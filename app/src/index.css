@@ -30,7 +30,8 @@ button {
 }
 button:disabled { opacity: 0.5; cursor: default; }
 button.link { border: none; background: none; color: var(--accent); text-decoration: underline; padding: 0 4px; }
-input {
+input,
+select {
   font: inherit;
   width: 100%;
   padding: 8px 10px;
@@ -132,3 +133,28 @@ input {
 .fields code { font-size: 12px; background: #f1ece2; padding: 0 4px; border-radius: 4px; }
 .judge-actions, .copy-buttons { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
 .small-btn { font-size: 12px; padding: 2px 10px; }
+
+/* 서버 종류 프리셋 */
+.presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.preset {
+  background: transparent;
+  color: inherit;
+  border: 1px solid #8884;
+}
+.preset.active {
+  background: #2f6feb;
+  border-color: #2f6feb;
+  color: #fff;
+}
+.preset-help {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  font-size: 0.85em;
+  opacity: 0.85;
+  line-height: 1.5;
+}

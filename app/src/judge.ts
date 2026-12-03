@@ -1,6 +1,17 @@
 // LLM-as-a-Judge: 답변이 끝나면 같은 서버·키·모델에 질문·근거·답변을 한 번 보내 판정 JSON을 받습니다.
 // 브라우저 앱(App.tsx)과 Node 재판정 스크립트(rejudge)가 같은 코드를 씁니다. 그래서 config.ts(import.meta.env)를 쓰지 않습니다.
-import { ApiError, headers, httpError, trimBase, type ServerConfig } from "./llm.ts";
+import {
+  acceptsTemplateKwargs,
+  ApiError,
+  errorFromBody,
+  fetchRetrying,
+  headers,
+  httpError,
+  isClaude,
+  markRejectsTemplateKwargs,
+  trimBase,
+  type ServerConfig,
+} from "./llm.ts";
 
 // j1: 노트북의 판정 프롬프트 그대로
 // j2: j1 + noHalluc·score 기준을 구체화 (7단계 실험: 단어·고유명사가 바뀐 환각을 j1이 못 잡음)
@@ -126,11 +137,19 @@ function pickDropped(errorText: string, remaining: string[]): string | undefined
 export async function judge(cfg: ServerConfig, input: JudgeInput, opts: JudgeOptions): Promise<JudgeRecord> {
   const started = Date.now();
   const version = opts.promptVersion ?? JUDGE_PROMPT_VERSION;
+  if (isClaude(cfg)) {
+    // Claude는 구조화 출력(JSON 스키마)으로 받으므로 옵션을 빼며 재시도할 일이 없습니다.
+    const { judgeClaude } = await import("./claude.ts");
+    const { raw, finishReason } = await judgeClaude(cfg, buildJudgePrompt(input, true, version), opts.signal);
+    return finishJudge(cfg, raw, finishReason, version, [], started);
+  }
   // 400이 오면 거부된 옵션을 빼고 다시 보냅니다.
   const optional = ["response_format", "chat_template_kwargs", "temperature"].filter(
     (k) => k !== "chat_template_kwargs" || opts.disableThinking,
   );
   const dropped: string[] = [];
+  // 답변 요청에서 이미 chat_template_kwargs를 거부한 서버(Gemini 등)면 처음부터 빼고 보냅니다.
+  if (opts.disableThinking && !acceptsTemplateKwargs(cfg)) dropped.push("chat_template_kwargs");
 
   for (;;) {
     const jsonOnly = dropped.includes("response_format");
@@ -147,7 +166,7 @@ export async function judge(cfg: ServerConfig, input: JudgeInput, opts: JudgeOpt
 
     let res: Response;
     try {
-      res = await fetch(`${trimBase(cfg.baseUrl)}/chat/completions`, {
+      res = await fetchRetrying(`${trimBase(cfg.baseUrl)}/chat/completions`, {
         method: "POST",
         headers: headers(cfg, true),
         body: JSON.stringify(body),
@@ -160,10 +179,13 @@ export async function judge(cfg: ServerConfig, input: JudgeInput, opts: JudgeOpt
 
     if (res.status === 400) {
       const text = await res.text();
+      // 키가 틀린 400(Gemini "API key not valid")은 옵션 문제가 아니므로 바로 오류로 보여 줍니다.
+      if (/api[_ ]?key/i.test(text)) throw errorFromBody(res, text);
       const remaining = optional.filter((k) => !dropped.includes(k));
       const drop = pickDropped(text, remaining);
       if (!drop) throw new ApiError("http", `400: 옵션을 모두 빼도 거부됨 · ${text.slice(0, 200)}`, 400);
       dropped.push(drop);
+      if (drop === "chat_template_kwargs") markRejectsTemplateKwargs(cfg);
       continue;
     }
     if (!res.ok) throw await httpError(res);
@@ -175,27 +197,36 @@ export async function judge(cfg: ServerConfig, input: JudgeInput, opts: JudgeOpt
       throw new ApiError("http", "판정 응답이 JSON이 아닙니다.");
     }
     const choice = data.choices?.[0];
-    const finishReason = choice?.finish_reason ?? "(없음)";
-    if (finishReason !== "stop") throw new Error(`판정 오류: finish_reason=${finishReason} (stop이 아님)`);
-
-    const raw = choice?.message?.content ?? "";
-    if (!raw.trim()) throw new Error("판정 오류: 판정 내용이 비었습니다. 생각 모드를 끄고 다시 시도하세요.");
-    // response_format을 뺀 경우 ```json 울타리가 붙을 수 있어 벗겨 냅니다.
-    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      throw new Error(`판정 오류: JSON.parse 실패 · ${raw.slice(0, 120)}`);
-    }
-    return {
-      result: validateJudge(parsed),
-      model: cfg.model,
-      promptVersion: version,
-      dropped,
-      finishReason,
-      ms: Date.now() - started,
-      raw,
-    };
+    return finishJudge(cfg, choice?.message?.content ?? "", choice?.finish_reason ?? "(없음)", version, dropped, started);
   }
+}
+
+/** 응답 본문을 검사해 JudgeRecord로 만듭니다. OpenAI 호환·Claude가 같이 씁니다. */
+function finishJudge(
+  cfg: ServerConfig,
+  raw: string,
+  finishReason: string,
+  version: JudgePromptVersion,
+  dropped: string[],
+  started: number,
+): JudgeRecord {
+  if (finishReason !== "stop") throw new Error(`판정 오류: finish_reason=${finishReason} (stop이 아님)`);
+  if (!raw.trim()) throw new Error("판정 오류: 판정 내용이 비었습니다. 생각 모드를 끄고 다시 시도하세요.");
+  // response_format을 뺀 경우 ```json 울타리가 붙을 수 있어 벗겨 냅니다.
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error(`판정 오류: JSON.parse 실패 · ${raw.slice(0, 120)}`);
+  }
+  return {
+    result: validateJudge(parsed),
+    model: cfg.model,
+    promptVersion: version,
+    dropped,
+    finishReason,
+    ms: Date.now() - started,
+    raw,
+  };
 }

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ANSWER_TEMPERATURE, APP_NAME, BM25_EXTRA_STOPWORDS, DEFAULT_BASE_URL, DEFAULT_MODEL, DOCS_URL } from "./config";
+import { ANSWER_TEMPERATURE, APP_NAME, BM25_EXTRA_STOPWORDS, DEFAULT_BASE_URL, DEFAULT_MODEL, DOCS_URL, guessPreset, PRESETS, recommendModel, type PresetId } from "./config";
 import { getEmbedder, type LoadProgress } from "./embed";
 import { buildBm25Index, hybridSearch, type Chunk, type SearchResult } from "./hybrid";
 import { judge, JUDGE_PROMPT_VERSION, type JudgeInput, type JudgeRecord } from "./judge";
-import { ApiError, listModels, streamChat, type ServerConfig } from "./llm";
+import { ApiError, isChatModel, isModelUnavailable, listModels, probeModel, streamChat, suggestedModel, type ServerConfig } from "./llm";
 import { buildPrompt, PROMPT_VERSION } from "./prompt";
 
 type Stage = "embed" | "search" | "generate";
@@ -36,7 +36,18 @@ const JUDGE_TIMEOUT_MS = 120_000; // 판정 응답을 기다리는 최대 시간
 type Conn =
   | { state: "idle" }
   | { state: "checking" }
-  | { state: "ok"; models: string[]; modelFound: boolean }
+  | {
+      state: "ok";
+      models: string[];
+      recommended?: string;
+      hidden: number;
+      changed?: { from: string; to: string };
+      /** 짧은 요청에 실제로 답한 모델 */
+      verified?: string;
+      /** 목록에는 있었지만 답하지 않아 뺀 모델 */
+      failed: string[];
+      probeError?: string;
+    }
   | { state: "error"; message: string };
 
 const SAMPLE_QUESTIONS = [
@@ -61,7 +72,14 @@ export default function App() {
   const [baseUrl, setBaseUrl] = useState(() => localStorage.getItem("baseUrl") ?? DEFAULT_BASE_URL);
   const [model, setModel] = useState(() => localStorage.getItem("model") ?? DEFAULT_MODEL);
   const [apiKey, setApiKey] = useState(""); // 키는 저장하지 않습니다.
-  const [disableThinking, setDisableThinking] = useState(true);
+  const [presetId, setPresetId] = useState<PresetId>(
+    () => (localStorage.getItem("preset") as PresetId | null) ?? guessPreset(localStorage.getItem("baseUrl") ?? DEFAULT_BASE_URL),
+  );
+  const preset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0];
+  const [thinkingOff, setThinkingOff] = useState(true);
+  const [manualModel, setManualModel] = useState(false); // 목록 대신 모델명을 직접 입력
+  // 생각 모드 끄기(chat_template_kwargs)는 vLLM(Qwen)에서만 보냅니다.
+  const disableThinking = preset.thinkingToggle && thinkingOff;
   const [conn, setConn] = useState<Conn>({ state: "idle" });
 
   const [docs, setDocs] = useState<Chunk[] | null>(null);
@@ -82,6 +100,26 @@ export default function App() {
 
   useEffect(() => localStorage.setItem("baseUrl", baseUrl), [baseUrl]);
   useEffect(() => localStorage.setItem("model", model), [model]);
+  useEffect(() => localStorage.setItem("preset", presetId), [presetId]);
+
+  /** 서버 종류를 바꿉니다. 지금 주소·모델명은 이전 종류 이름으로 기억해 두고, 키는 비웁니다(다른 서버로 키가 가지 않도록). */
+  function choosePreset(id: PresetId) {
+    if (id === presetId) return;
+    localStorage.setItem(`server:${presetId}`, JSON.stringify({ baseUrl, model }));
+    const next = PRESETS.find((p) => p.id === id)!;
+    let saved: { baseUrl?: string; model?: string } = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(`server:${id}`) ?? "{}");
+    } catch {
+      /* 저장값이 깨졌으면 기본값을 씁니다. */
+    }
+    setPresetId(id);
+    setBaseUrl(saved.baseUrl || next.baseUrl);
+    setModel(saved.model ?? next.model);
+    setApiKey("");
+    setConn({ state: "idle" });
+    setBanner(null);
+  }
 
   useEffect(() => {
     fetch(DOCS_URL)
@@ -101,7 +139,50 @@ export default function App() {
     setConn({ state: "checking" });
     try {
       const models = await listModels(cfg);
-      setConn({ state: "ok", models, modelFound: models.includes(model) });
+      // 글로 답하지 못하는 모델(음성·이미지·임베딩 등)은 목록에서 뺍니다.
+      const filtered = models.filter(isChatModel);
+      let usable = filtered;
+      // 지금 모델명이 목록에 없으면 추천 모델(없으면 목록 첫 번째)로 바꿉니다.
+      let chosen = usable.includes(model) ? model : (recommendModel(preset, usable) ?? usable[0] ?? model);
+      // OpenAI·Gemini는 목록에 있어도 막힌 모델이 있어, 짧은 요청으로 실제로 답하는지 확인합니다(최대 3개 시도).
+      // vLLM은 띄운 모델만, Claude는 키로 쓸 수 있는 모델만 목록에 나오므로 확인하지 않습니다.
+      const failed: { model: string; message: string }[] = [];
+      let verified: string | undefined;
+      let probeError: string | undefined;
+      if ((preset.id === "gemini" || preset.id === "openai") && chosen) {
+        for (let i = 0; i < 3 && chosen; i++) {
+          try {
+            await probeModel({ ...cfg, model: chosen });
+            verified = chosen;
+            break;
+          } catch (e) {
+            const message = e instanceof ApiError ? e.message : String(e);
+            if (!isModelUnavailable(e)) {
+              probeError = message; // 429·503·네트워크: 모델 탓이 아니므로 다른 모델로 넘어가지 않습니다.
+              break;
+            }
+            failed.push({ model: chosen, message });
+            usable = usable.filter((m) => m !== chosen);
+            const hint = suggestedModel(message);
+            chosen = (hint && usable.includes(hint) ? hint : undefined) ?? recommendModel(preset, usable) ?? usable[0];
+          }
+        }
+      }
+      const recommended = verified ?? recommendModel(preset, usable);
+      // 추천(또는 응답 확인된) 모델을 목록 맨 위에 둡니다.
+      if (recommended) usable = [recommended, ...usable.filter((m) => m !== recommended)];
+      if (chosen && chosen !== model) setModel(chosen);
+      setManualModel(false);
+      setConn({
+        state: "ok",
+        models: usable,
+        recommended,
+        hidden: models.length - filtered.length,
+        changed: chosen && chosen !== model ? { from: model, to: chosen } : undefined,
+        verified,
+        failed: failed.map((f) => f.model),
+        probeError: probeError ?? (failed.length && !verified ? failed[failed.length - 1].message : undefined),
+      });
       setBanner(null);
     } catch (e) {
       const message = e instanceof ApiError ? e.message : String(e);
@@ -260,25 +341,77 @@ export default function App() {
 
       <section className="panel settings">
         <h2>API 서버 연결</h2>
+        <div className="presets" role="radiogroup" aria-label="서버 종류">
+          {PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              role="radio"
+              aria-checked={p.id === presetId}
+              className={p.id === presetId ? "preset active" : "preset"}
+              onClick={() => choosePreset(p.id)}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        <ul className="preset-help">
+          {preset.help.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+          <li>
+            키는 이 탭의 메모리에만 두고 저장하지 않으며, 고른 API 서버로만 보냅니다. 서버 종류를 바꾸면 키 칸이 비워집니다. 공개 서비스라면 키는
+            브라우저가 아니라 서버에 둬야 하니, 수업용으로 사용 한도를 낮게 건 키를 쓰세요.
+          </li>
+        </ul>
         <div className="grid">
           <label>
-            주소 (/v1까지)
-            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…/v1" />
+            주소
+            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={preset.baseUrl || "https://…/v1"} />
           </label>
           <label>
-            키 <small>(저장하지 않음 · Colab은 아무 값)</small>
-            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="local" />
+            {preset.keyLabel}
+            <input
+              type="password"
+              autoComplete="off"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={preset.keyPlaceholder}
+            />
           </label>
           <label>
-            모델명
-            <input value={model} onChange={(e) => setModel(e.target.value)} />
+            모델명{" "}
+            {conn.state === "ok" && !manualModel && conn.models.length > 0 && (
+              <small>
+                (쓸 수 있는 모델 {conn.models.length}개{conn.hidden > 0 && ` · 음성·이미지·임베딩 모델 ${conn.hidden}개 숨김`}
+                {conn.failed.length > 0 && ` · 응답 없어 뺀 모델: ${conn.failed.join(", ")}`})
+              </small>
+            )}
+            {conn.state === "ok" && !manualModel && conn.models.length > 0 ? (
+              <select
+                value={model}
+                onChange={(e) => (e.target.value === "__manual__" ? setManualModel(true) : setModel(e.target.value))}
+              >
+                {!conn.models.includes(model) && <option value={model}>{model || "(모델을 고르세요)"}</option>}
+                {conn.models.map((m) => (
+                  <option key={m} value={m}>
+                    {m === conn.verified ? `★ ${m} (응답 확인됨)` : m === conn.recommended ? `★ ${m} (추천)` : m}
+                  </option>
+                ))}
+                <option value="__manual__">직접 입력…</option>
+              </select>
+            ) : (
+              <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="「연결 확인」을 누르면 목록에서 고를 수 있습니다" />
+            )}
           </label>
         </div>
         <div className="row">
-          <label className="check">
-            <input type="checkbox" checked={disableThinking} onChange={(e) => setDisableThinking(e.target.checked)} />
-            생각 모드 끄기 (Qwen3.5: 빠르게 답함)
-          </label>
+          {preset.thinkingToggle && (
+            <label className="check">
+              <input type="checkbox" checked={thinkingOff} onChange={(e) => setThinkingOff(e.target.checked)} />
+              생각 모드 끄기 (Qwen3.5: 빠르게 답함)
+            </label>
+          )}
           <button onClick={checkConnection} disabled={conn.state === "checking"}>
             {conn.state === "checking" ? "확인 중…" : "연결 확인"}
           </button>
@@ -294,7 +427,7 @@ export default function App() {
           임베딩 모델: {embedReady ? "준비됨" : progressList.length ? "내려받는 중" : "첫 질문 때 내려받습니다(약 200MB)"}
         </span>
         <span className="muted small">
-          답변 설정: 프롬프트 {PROMPT_VERSION} · temperature {ANSWER_TEMPERATURE} · BM25 제외어 {BM25_EXTRA_STOPWORDS.join(", ")} · 판정 프롬프트 {JUDGE_PROMPT_VERSION}
+          답변 설정: 프롬프트 {PROMPT_VERSION} · temperature {presetId === "claude" ? "보내지 않음(Claude)" : ANSWER_TEMPERATURE} · BM25 제외어 {BM25_EXTRA_STOPWORDS.join(", ")} · 판정 프롬프트 {JUDGE_PROMPT_VERSION}
         </span>
         {progressList.map((p) => (
           <div key={p.file} className="progress">
@@ -366,11 +499,23 @@ function ConnStatus({ conn, model, onRetry }: { conn: Conn; model: string; onRet
     <span>
       <span className="ok">연결됨</span>
       {" · "}
-      {conn.modelFound ? (
-        <span className="ok">모델 일치</span>
+      {conn.verified === model ? (
+        <span className="ok">
+          모델 응답 확인됨
+          {conn.changed && model === conn.changed.to && ` (쓸 수 없는 "${conn.changed.from || "빈 칸"}" 대신 이 모델로 바꿈)`}
+        </span>
+      ) : conn.probeError && conn.models.includes(model) ? (
+        <span className="bad">모델 응답 확인 실패: {conn.probeError}</span>
+      ) : conn.models.includes(model) ? (
+        <span className="ok">
+          모델 일치
+          {conn.changed && model === conn.changed.to && ` (쓸 수 없는 "${conn.changed.from || "빈 칸"}" 대신 추천 모델로 바꿈)`}
+        </span>
+      ) : !model.trim() ? (
+        <span className="bad">모델명 칸에서 목록({conn.models.length}개) 중 하나를 고르세요</span>
       ) : (
         <span className="bad" title={conn.models.join(", ")}>
-          모델명 불일치: 서버 목록에 "{model}"이 없습니다 ({conn.models.join(", ") || "목록 비어 있음"})
+          모델명 불일치: 쓸 수 있는 목록에 "{model}"이 없습니다. 모델명 칸에서 ★추천 모델을 고르세요.
         </span>
       )}
     </span>

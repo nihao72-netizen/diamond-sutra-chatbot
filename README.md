@@ -10,8 +10,19 @@
 ## 사용 방법
 
 1. 배포 주소를 엽니다.
-2. 「API 서버 연결」에 OpenAI 호환 서버의 주소(`/v1`까지), 키, 모델명을 넣고 **연결 확인**을 누릅니다. "연결됨 · 모델 일치"가 보이면 준비가 끝납니다.
-   - 수업용 Colab vLLM 서버는 키에 아무 값이나 넣습니다. 서버가 꺼져 있으면 "ngrok 터널이 꺼져 있습니다" 배너가 뜹니다.
+2. 「API 서버 연결」에서 서버 종류를 고르고 키를 넣은 뒤 **연결 확인**을 누릅니다. 종류를 고르면 주소·모델명이 채워지고 키 받는 곳이 안내됩니다.
+
+   | 서버 종류 | 주소(자동) | 키 | 모델명 |
+   |---|---|---|---|
+   | 1. vLLM (Colab) | 강사 ngrok 주소 `…/v1` | 아무 값 | `cyankiwi/Qwen3.5-4B-AWQ-4bit` |
+   | 2. OpenAI (Codex) | `https://api.openai.com/v1` | platform.openai.com API 키 | 연결 확인 후 목록에서 |
+   | 3. Claude (Anthropic) | `https://api.anthropic.com` | console.anthropic.com API 키 | `claude-opus-5-5` |
+   | 4. Gemini (Google AI Studio) | `https://generativelanguage.googleapis.com/v1beta/openai` | aistudio.google.com API 키 | 연결 확인 후 목록에서 |
+
+   - 연결 확인을 누르면 글로 답하는 모델만 선택 상자에 나옵니다(음성·이미지·임베딩 모델 숨김). OpenAI·Gemini는 고른 모델에 짧은 시험 요청을 보내, 목록에 있어도 막힌 모델(예: 새 사용자에게 닫힌 `gemini-2.5-flash`)이면 답하는 모델로 바꿉니다.
+   - Claude는 OpenAI 호환 주소 대신 Anthropic 공식 SDK(`@anthropic-ai/sdk`)로 호출하며 temperature를 보내지 않습니다.
+   - 키는 저장하지 않고, 서버 종류를 바꾸면 키 칸이 비워집니다. 공개 서비스라면 키는 서버에 둬야 하므로 수업용으로 한도를 낮게 건 키를 씁니다.
+   - 서버가 꺼져 있으면 "ngrok 터널이 꺼져 있습니다" 배너가, 모델이 붐비면(503) 두 번 자동 재시도 후 안내가 뜹니다.
    - 주소와 모델명만 브라우저(localStorage)에 저장하고, **키는 저장하지 않습니다**(새로고침하면 다시 입력).
 3. 질문을 보냅니다. 첫 질문 때 임베딩 모델(약 200MB)을 내려받고, 다음부터는 브라우저 캐시를 씁니다.
 4. 답변 아래 **출처 칩**을 누르면 근거 청크와 원문 링크가, **판정 배지**를 누르면 판정 상세와 JSON 복사 버튼이 나옵니다.
